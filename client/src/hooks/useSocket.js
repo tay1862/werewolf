@@ -3,7 +3,7 @@ import { io } from 'socket.io-client';
 
 const SOCKET_URL = typeof window !== 'undefined'
   ? window.location.origin
-  : 'http://localhost:3000';
+  : 'http://localhost:3008';
 
 let sharedSocket = null;
 
@@ -23,13 +23,33 @@ export function useSocket() {
 
     socketRef.current = sharedSocket;
 
-    const onConnect = () => setConnected(true);
+    const onConnect = () => {
+      setConnected(true);
+      // Auto-rejoin room on reconnect
+      const roomCode = localStorage.getItem('roomCode');
+      const playerId = localStorage.getItem('playerId');
+      if (roomCode && playerId) {
+        sharedSocket.emit('rejoin-room', { code: roomCode, playerId }, (res) => {
+          if (res?.success) {
+            console.log('[socket] rejoined room', roomCode);
+          }
+        });
+      }
+    };
     const onDisconnect = () => setConnected(false);
 
     sharedSocket.on('connect', onConnect);
     sharedSocket.on('disconnect', onDisconnect);
 
-    if (sharedSocket.connected) setConnected(true);
+    if (sharedSocket.connected) {
+      setConnected(true);
+      // Also rejoin on first mount if already connected
+      const roomCode = localStorage.getItem('roomCode');
+      const playerId = localStorage.getItem('playerId');
+      if (roomCode && playerId) {
+        sharedSocket.emit('rejoin-room', { code: roomCode, playerId });
+      }
+    }
 
     return () => {
       sharedSocket.off('connect', onConnect);

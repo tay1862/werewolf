@@ -18,6 +18,10 @@ function shuffle(arr) {
   return a;
 }
 
+function findPlayerBySocket(room, socketId) {
+  return room.players.find((p) => p.socketId === socketId);
+}
+
 function getPublicRoom(room) {
   return {
     code: room.code,
@@ -56,16 +60,63 @@ function getGMRoom(room) {
   };
 }
 
+function emitToPlayer(io, player, event, data) {
+  if (player.socketId) {
+    io.to(player.socketId).emit(event, data);
+  }
+}
+
+function emitGMUpdate(io, room) {
+  const gm = room.players.find((p) => p.isGM);
+  if (gm && gm.socketId) {
+    io.to(gm.socketId).emit('gm-update', getGMRoom(room));
+  }
+}
+
 module.exports = function registerGameHandlers(io, db) {
   io.on('connection', (socket) => {
+
+    // --- Auto-rejoin on reconnect ---
+    socket.on('rejoin-room', ({ code, playerId }, callback) => {
+      const room = rooms[code];
+      if (!room) return callback?.({ success: false });
+      const player = room.players.find((p) => p.id === playerId);
+      if (!player) return callback?.({ success: false });
+
+      // Update socket mapping
+      player.socketId = socket.id;
+      player.connected = true;
+      socket.join(code);
+      socket.data.roomCode = code;
+      socket.data.playerId = playerId;
+
+      // If this is the GM, update gmSocketId
+      if (player.isGM) {
+        room.gmSocketId = socket.id;
+      }
+
+      callback?.({ success: true, isGM: player.isGM });
+      io.to(code).emit('room-update', getPublicRoom(room));
+
+      // If game already started and player has a role, re-send it
+      if (room.gameStarted && player.role && !player.isGM) {
+        socket.emit('your-role', { role: player.role });
+      }
+      // Re-send current phase info
+      if (room.gameStarted) {
+        socket.emit('phase-change', { phase: room.phase, message: '', duration: room.phaseTimeLeft || 0 });
+      }
+    });
+
     socket.on('create-room', ({ playerName }, callback) => {
       let code;
       do { code = generateRoomCode(); } while (rooms[code]);
 
-      const player = { id: socket.id, name: playerName, isGM: true, alive: true, connected: true, role: null, team: null };
+      const playerId = uuidv4();
+      const player = { id: playerId, socketId: socket.id, name: playerName, isGM: true, alive: true, connected: true, role: null, team: null };
       rooms[code] = {
         code,
-        gmId: socket.id,
+        gmSocketId: socket.id,
         players: [player],
         phase: 'lobby',
         round: 0,
@@ -85,50 +136,90 @@ module.exports = function registerGameHandlers(io, db) {
 
       socket.join(code);
       socket.data.roomCode = code;
-      socket.data.playerId = socket.id;
+      socket.data.playerId = playerId;
 
-      callback({ success: true, code, isGM: true, playerId: socket.id });
+      callback({ success: true, code, isGM: true, playerId });
       io.to(code).emit('room-update', getPublicRoom(rooms[code]));
     });
 
     socket.on('join-room', ({ code, playerName }, callback) => {
-      const room = rooms[code.toUpperCase()];
-      if (!room) return callback({ success: false, error: 'ไม่พบห้องนี้' });
-      if (room.gameStarted) return callback({ success: false, error: 'เกมเริ่มไปแล้ว' });
-
-      const existing = room.players.find((p) => p.id === socket.id);
-      if (existing) {
-        existing.connected = true;
-        socket.join(code.toUpperCase());
-        socket.data.roomCode = code.toUpperCase();
-        return callback({ success: true, code: code.toUpperCase(), isGM: existing.isGM, playerId: socket.id });
+      const roomCode = code.toUpperCase();
+      const room = rooms[roomCode];
+      if (!room) return callback({ success: false, error: 'ບໍ່ພົບຫ້ອງນີ້' });
+      if (room.gameStarted) {
+        // Allow reconnect by name if game started
+        const existing = room.players.find((p) => p.name === playerName && !p.isGM);
+        if (existing) {
+          existing.socketId = socket.id;
+          existing.connected = true;
+          socket.join(roomCode);
+          socket.data.roomCode = roomCode;
+          socket.data.playerId = existing.id;
+          io.to(roomCode).emit('room-update', getPublicRoom(room));
+          callback({ success: true, code: roomCode, isGM: false, playerId: existing.id });
+          // Re-send role
+          if (existing.role) {
+            socket.emit('your-role', { role: existing.role });
+          }
+          return;
+        }
+        return callback({ success: false, error: 'ເກມເລີ່ມໄປແລ້ວ' });
       }
 
-      const player = { id: socket.id, name: playerName, isGM: false, alive: true, connected: true, role: null, team: null };
-      room.players.push(player);
-      socket.join(code.toUpperCase());
-      socket.data.roomCode = code.toUpperCase();
-      socket.data.playerId = socket.id;
+      // Check if same name already exists (reconnect in lobby)
+      const existing = room.players.find((p) => p.name === playerName);
+      if (existing) {
+        existing.socketId = socket.id;
+        existing.connected = true;
+        socket.join(roomCode);
+        socket.data.roomCode = roomCode;
+        socket.data.playerId = existing.id;
+        io.to(roomCode).emit('room-update', getPublicRoom(room));
+        return callback({ success: true, code: roomCode, isGM: existing.isGM, playerId: existing.id });
+      }
 
-      callback({ success: true, code: code.toUpperCase(), isGM: false, playerId: socket.id });
-      io.to(code.toUpperCase()).emit('room-update', getPublicRoom(room));
+      const playerId = uuidv4();
+      const player = { id: playerId, socketId: socket.id, name: playerName, isGM: false, alive: true, connected: true, role: null, team: null };
+      room.players.push(player);
+      socket.join(roomCode);
+      socket.data.roomCode = roomCode;
+      socket.data.playerId = playerId;
+
+      callback({ success: true, code: roomCode, isGM: false, playerId });
+      io.to(roomCode).emit('room-update', getPublicRoom(room));
+    });
+
+    // --- Get my role (client requests after navigating to Game page) ---
+    socket.on('get-my-role', ({ code }, callback) => {
+      const room = rooms[code];
+      if (!room) return callback?.({ success: false });
+      const player = findPlayerBySocket(room, socket.id);
+      if (!player) {
+        // Try matching by playerId from socket.data
+        const p2 = room.players.find((p) => p.id === socket.data.playerId);
+        if (p2 && p2.role) return callback?.({ success: true, role: p2.role });
+        return callback?.({ success: false });
+      }
+      if (player.isGM || !player.role) return callback?.({ success: false });
+      callback?.({ success: true, role: player.role });
     });
 
     socket.on('start-game', ({ code, roleConfig }, callback) => {
       const room = rooms[code];
-      if (!room) return callback?.({ success: false, error: 'ไม่พบห้อง' });
-      if (room.gmId !== socket.id) return callback?.({ success: false, error: 'เฉพาะ GM เท่านั้น' });
+      if (!room) return callback?.({ success: false, error: 'ບໍ່ພົບຫ້ອງ' });
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return callback?.({ success: false, error: 'ເຉພາະ GM ເທົ່ານັ້ນ' });
 
       const playerCount = room.players.filter((p) => !p.isGM).length;
       const totalRoles = roleConfig.reduce((sum, r) => sum + r.count, 0);
       if (totalRoles !== playerCount) {
-        return callback?.({ success: false, error: `จำนวน role (${totalRoles}) ไม่ตรงกับผู้เล่น (${playerCount})` });
+        return callback?.({ success: false, error: `ຈຳນວນ Role (${totalRoles}) ບໍ່ຕົງກັບຜູ້ຫຼິ້ນ (${playerCount})` });
       }
 
       const allRoles = [];
       for (const rc of roleConfig) {
         const roleData = db.prepare('SELECT * FROM roles WHERE name = ? AND is_active = 1').get(rc.name);
-        if (!roleData) return callback?.({ success: false, error: `Role ${rc.name} ไม่พบ` });
+        if (!roleData) return callback?.({ success: false, error: `Role ${rc.name} ບໍ່ພົບ` });
         for (let i = 0; i < rc.count; i++) allRoles.push(roleData);
       }
 
@@ -144,24 +235,26 @@ module.exports = function registerGameHandlers(io, db) {
       room.round = 0;
       room.roleConfig = roleConfig;
 
+      // Emit phase-change FIRST so clients navigate, then they request role via get-my-role
+      callback?.({ success: true });
+      io.to(code).emit('room-update', getPublicRoom(room));
+      io.to(code).emit('phase-change', { phase: 'reveal', message: 'ແຈກໄພ່ແລ້ວ! ແຕ່ລະຄົນເບິ່ງ Role ຂອງຕົນເອງໄດ້ເລີຍ' });
+
+      // Also emit your-role to currently connected players (in case they don't navigate)
       room.players.forEach((p) => {
-        if (!p.isGM && p.role) {
-          io.to(p.id).emit('your-role', { role: p.role });
+        if (!p.isGM && p.role && p.socketId) {
+          io.to(p.socketId).emit('your-role', { role: p.role });
         }
       });
 
-      callback?.({ success: true });
-      io.to(code).emit('room-update', getPublicRoom(room));
-      io.to(code).emit('phase-change', { phase: 'reveal', message: 'แจกไพ่แล้ว! แต่ละคนดู role ของตัวเองได้เลย' });
-
-      const gmSocket = io.sockets.sockets.get(room.gmId);
-      if (gmSocket) gmSocket.emit('gm-update', getGMRoom(room));
+      emitGMUpdate(io, room);
     });
 
     socket.on('set-phase', ({ code, phase, duration }, callback) => {
       const room = rooms[code];
       if (!room) return;
-      if (room.gmId !== socket.id) return;
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return;
 
       if (room.phaseTimerInterval) {
         clearInterval(room.phaseTimerInterval);
@@ -172,10 +265,10 @@ module.exports = function registerGameHandlers(io, db) {
       if (phase === 'night') room.round += 1;
 
       const phaseMessages = {
-        day: `กลางวัน - รอบที่ ${room.round}: ถกเถียงและโหวตเนรณ`,
-        night: `กลางคืน - รอบที่ ${room.round}: ปิดตา หมาป่าลงมือ...`,
-        reveal: 'เปิดเผย role!',
-        vote: 'เวลาโหวต! เลือกคนที่จะเนรณออกจากหมู่บ้าน',
+        day: `ກາງວັນ - ຮົບທີ ${room.round}: ຖົກເຖີຍງແລະໂຫວດໄລ່ອອກ`,
+        night: `ກາງຄືນ - ຮົບທີ ${room.round}: ປິດຕາ ໝາປ່າລົງມື...`,
+        reveal: 'ເປີດເຜີຍ Role!',
+        vote: 'ເວລາໂຫວດ! ເລືອກຄົນທີ່ຈະໄລ່ອອກຈາກໝູ່ບ້ານ',
       };
 
       const dur = duration || (phase === 'night' ? 60 : 120);
@@ -198,18 +291,18 @@ module.exports = function registerGameHandlers(io, db) {
 
       io.to(code).emit('phase-change', { phase, message: phaseMessages[phase] || phase, duration: dur });
       io.to(code).emit('room-update', getPublicRoom(room));
-      const gmSocket = io.sockets.sockets.get(room.gmId);
-      if (gmSocket) gmSocket.emit('gm-update', getGMRoom(room));
+      emitGMUpdate(io, room);
       callback?.({ success: true });
     });
 
     socket.on('kill-player', ({ code, playerId }, callback) => {
       const room = rooms[code];
       if (!room) return;
-      if (room.gmId !== socket.id) return;
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return;
 
       const player = room.players.find((p) => p.id === playerId);
-      if (!player) return callback?.({ success: false, error: 'ไม่พบผู้เล่น' });
+      if (!player) return callback?.({ success: false, error: 'ບໍ່ພົບຜູ້ຫຼິ້ນ' });
 
       player.alive = false;
 
@@ -229,27 +322,28 @@ module.exports = function registerGameHandlers(io, db) {
         role: player.role,
       });
       io.to(code).emit('room-update', getPublicRoom(room));
-      const gmSocket = io.sockets.sockets.get(room.gmId);
-      if (gmSocket) gmSocket.emit('gm-update', getGMRoom(room));
+      emitGMUpdate(io, room);
       callback?.({ success: true });
     });
 
     socket.on('revive-player', ({ code, playerId }, callback) => {
       const room = rooms[code];
-      if (!room || room.gmId !== socket.id) return;
+      if (!room) return;
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return;
       const player = room.players.find((p) => p.id === playerId);
       if (!player) return callback?.({ success: false });
       player.alive = true;
       io.to(code).emit('room-update', getPublicRoom(room));
-      const gmSocket = io.sockets.sockets.get(room.gmId);
-      if (gmSocket) gmSocket.emit('gm-update', getGMRoom(room));
+      emitGMUpdate(io, room);
       callback?.({ success: true });
     });
 
     socket.on('broadcast', ({ code, message }, callback) => {
       const room = rooms[code];
       if (!room) return;
-      if (room.gmId !== socket.id) return;
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return;
       io.to(code).emit('gm-broadcast', { message, timestamp: Date.now() });
       callback?.({ success: true });
     });
@@ -258,10 +352,10 @@ module.exports = function registerGameHandlers(io, db) {
       const room = rooms[code];
       if (!room) return;
 
-      const voter = room.players.find((p) => p.id === socket.id);
-      if (!voter || !voter.alive) return callback?.({ success: false, error: 'ไม่สามารถโหวตได้' });
+      const voter = findPlayerBySocket(room, socket.id);
+      if (!voter || !voter.alive) return callback?.({ success: false, error: 'ບໍ່ສາມາດໂຫວດໄດ້' });
 
-      room.votes[socket.id] = targetId;
+      room.votes[voter.id] = targetId;
 
       const aliveCount = room.players.filter((p) => p.alive && !p.isGM).length;
       const voteCount = Object.keys(room.votes).length;
@@ -278,7 +372,9 @@ module.exports = function registerGameHandlers(io, db) {
 
     socket.on('end-vote', ({ code }, callback) => {
       const room = rooms[code];
-      if (!room || room.gmId !== socket.id) return;
+      if (!room) return;
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return;
       if (room.phaseTimerInterval) {
         clearInterval(room.phaseTimerInterval);
         room.phaseTimerInterval = null;
@@ -291,18 +387,18 @@ module.exports = function registerGameHandlers(io, db) {
       const room = rooms[code];
       if (!room) return;
 
-      const sender = room.players.find((p) => p.id === socket.id);
+      const sender = findPlayerBySocket(room, socket.id);
       if (!sender) return;
 
       const isWolfChannel = channel === 'wolf';
       if (isWolfChannel) {
         const isWolf = sender.team === 'werewolf' || sender.isGM;
-        if (!isWolf) return callback?.({ success: false, error: 'เฉพาะ Werewolf เท่านั้น' });
+        if (!isWolf) return callback?.({ success: false, error: 'ເຉພາະ Werewolf ເທົ່ານັ້ນ' });
       }
 
       const msg = {
         id: uuidv4(),
-        senderId: socket.id,
+        senderId: sender.id,
         senderName: sender.name,
         message,
         channel: isWolfChannel ? 'wolf' : 'public',
@@ -312,9 +408,9 @@ module.exports = function registerGameHandlers(io, db) {
       if (isWolfChannel) {
         room.wolfChat.push(msg);
         const wolfPlayers = room.players.filter((p) => p.team === 'werewolf');
-        wolfPlayers.forEach((p) => io.to(p.id).emit('chat-message', msg));
-        const gmSocket = io.sockets.sockets.get(room.gmId);
-        if (gmSocket) gmSocket.emit('chat-message', msg);
+        wolfPlayers.forEach((p) => emitToPlayer(io, p, 'chat-message', msg));
+        const gm = room.players.find((p) => p.isGM);
+        if (gm) emitToPlayer(io, gm, 'chat-message', msg);
       } else {
         room.chat.push(msg);
         io.to(code).emit('chat-message', msg);
@@ -325,7 +421,9 @@ module.exports = function registerGameHandlers(io, db) {
 
     socket.on('end-game', ({ code, winner }, callback) => {
       const room = rooms[code];
-      if (!room || room.gmId !== socket.id) return;
+      if (!room) return;
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return;
 
       if (room.phaseTimerInterval) {
         clearInterval(room.phaseTimerInterval);
@@ -353,13 +451,26 @@ module.exports = function registerGameHandlers(io, db) {
     socket.on('get-gm-data', ({ code }, callback) => {
       const room = rooms[code];
       if (!room) return callback?.({ success: false });
-      if (room.gmId !== socket.id) return callback?.({ success: false });
+      const gmPlayer = findPlayerBySocket(room, socket.id);
+      if (!gmPlayer || !gmPlayer.isGM) return callback?.({ success: false });
       callback?.({ success: true, data: getGMRoom(room) });
     });
 
     socket.on('get-room', ({ code }, callback) => {
       const room = rooms[code];
-      if (!room) return callback?.({ success: false, error: 'ไม่พบห้อง' });
+      if (!room) return callback?.({ success: false, error: 'ບໍ່ພົບຫ້ອງ' });
+
+      // Make sure this socket is tracked in the room
+      const player = findPlayerBySocket(room, socket.id);
+      if (!player && socket.data.playerId) {
+        const p2 = room.players.find((p) => p.id === socket.data.playerId);
+        if (p2) {
+          p2.socketId = socket.id;
+          p2.connected = true;
+          socket.join(code);
+        }
+      }
+
       callback?.({ success: true, data: getPublicRoom(room) });
     });
 
@@ -367,7 +478,7 @@ module.exports = function registerGameHandlers(io, db) {
       const code = socket.data.roomCode;
       if (!code || !rooms[code]) return;
       const room = rooms[code];
-      const player = room.players.find((p) => p.id === socket.id);
+      const player = findPlayerBySocket(room, socket.id);
       if (player) {
         player.connected = false;
         io.to(code).emit('room-update', getPublicRoom(room));
@@ -415,12 +526,14 @@ function resolveVote(io, room, code, db) {
       });
     }
   } else {
-    io.to(code).emit('vote-tied', { message: 'โหวตเสมอ! ไม่มีใครถูกเนรณ' });
+    io.to(code).emit('vote-tied', { message: 'ໂຫວດສະເໝີ! ບໍ່ມີໃຜຖືກໄລ່ອອກ' });
   }
 
   room.votes = {};
   io.to(code).emit('vote-resolved', { exiled, voteCounts });
   io.to(code).emit('room-update', getPublicRoom(room));
-  const gmSocket = io.sockets.sockets.get(room.gmId);
-  if (gmSocket) gmSocket.emit('gm-update', getGMRoom(room));
+  const gm = room.players.find((p) => p.isGM);
+  if (gm && gm.socketId) {
+    io.to(gm.socketId).emit('gm-update', getGMRoom(room));
+  }
 }

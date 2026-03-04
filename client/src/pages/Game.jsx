@@ -44,6 +44,12 @@ export default function Game() {
       if (!res.success) { toast.error('ບໍ່ພົບຫ້ອງ'); navigate('/'); }
       else setRoom(res.data);
     });
+    // Request role after mount (handles the case where your-role was emitted before we navigated here)
+    emit('get-my-role', { code }, (res) => {
+      if (res?.success && res.role) {
+        setMyRole(res.role);
+      }
+    });
   }, [connected]);
 
   useEffect(() => {
