@@ -1,0 +1,113 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    @apply bg-midnight text-white min-h-screen;
+    font-family: 'Inter', 'Noto Sans Thai', sans-serif;
+  }
+  ::-webkit-scrollbar {
+    width: 4px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0a0e1a;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #2d3748;
+    border-radius: 2px;
+  }
+}
+
+@layer components {
+  .card-3d {
+    perspective: 1000px;
+    transform-style: preserve-3d;
+  }
+  .card-inner {
+    transition: transform 0.8s cubic-bezier(0.4, 0, 0.2, 1);
+    transform-style: preserve-3d;
+    position: relative;
+  }
+  .card-inner.flipped {
+    transform: rotateY(180deg);
+  }
+  .card-front,
+  .card-back {
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+    position: absolute;
+    inset: 0;
+  }
+  .card-back {
+    transform: rotateY(180deg);
+  }
+
+  .btn-primary {
+    @apply bg-gradient-to-r from-moon to-yellow-600 text-black font-bold py-3 px-6 rounded-xl
+           hover:from-yellow-400 hover:to-yellow-500 transition-all duration-200
+           active:scale-95 shadow-lg shadow-moon/30;
+  }
+  .btn-danger {
+    @apply bg-gradient-to-r from-red-700 to-red-900 text-white font-bold py-3 px-6 rounded-xl
+           hover:from-red-600 hover:to-red-800 transition-all duration-200
+           active:scale-95 shadow-lg shadow-red-900/40;
+  }
+  .btn-ghost {
+    @apply border border-white/20 text-white/80 font-medium py-3 px-6 rounded-xl
+           hover:bg-white/10 hover:text-white transition-all duration-200 active:scale-95;
+  }
+  .btn-wolf {
+    @apply bg-gradient-to-r from-red-900 to-red-700 text-white font-bold py-2 px-4 rounded-lg
+           hover:from-red-800 hover:to-red-600 transition-all duration-200 active:scale-95;
+  }
+  .glass-card {
+    @apply bg-white/5 backdrop-blur-sm border border-white/10 rounded-2xl;
+  }
+  .input-field {
+    @apply bg-white/10 border border-white/20 rounded-xl px-4 py-3 text-white placeholder-white/40
+           focus:outline-none focus:ring-2 focus:ring-moon/50 focus:border-moon/50 transition-all w-full;
+  }
+
+  .team-village {
+    @apply text-blue-400;
+  }
+  .team-werewolf {
+    @apply text-red-400;
+  }
+  .team-neutral {
+    @apply text-purple-400;
+  }
+
+  .phase-day {
+    @apply from-amber-900/60 to-orange-900/40;
+  }
+  .phase-night {
+    @apply from-indigo-950/80 to-blue-950/60;
+  }
+
+  .scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.particle {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  animation: floatParticle linear infinite;
+}
+
+@keyframes floatParticle {
+  0% { transform: translateY(100vh) scale(0); opacity: 0; }
+  10% { opacity: 0.6; }
+  90% { opacity: 0.3; }
+  100% { transform: translateY(-100px) scale(1); opacity: 0; }
+}
